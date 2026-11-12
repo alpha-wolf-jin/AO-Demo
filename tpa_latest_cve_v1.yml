@@ -36,7 +36,7 @@
     client_id: rhtpa-cli
     keycloak_admin_user: admin
     validate_certs: false              # mirrors curl -k; set true once CA is trusted
-    hide_secrets: true
+    hide_secrets: false
 
     sort_by: id                        # id | published
     cve_only: true                     # ignore non-CVE identifiers (GHSA-..., etc.)
