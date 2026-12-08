@@ -215,12 +215,12 @@
           {{ {'tpa_latest_cve': tpa_latest_cve, 'tpa_cve_list': tpa_cve_list}
              | combine({'cve_id': tpa_latest_cve.id} if publish_cve_id | bool else {}) }}
 
-    - name: Post to Slack
-      ansible.builtin.include_tasks: tasks/slack_notify.yml
-      when: notify_slack | bool
-      vars:
-        slack_status: completed
-        slack_title: "Latest CVE in TPA: {{ tpa_latest_cve.id }}"
-        slack_text: "{{ tpa_latest_cve.title | default('', true) }}\nPublished: {{ tpa_latest_cve.published | default('n/a', true) }}\n\nCheck the AAP job output for details.\nLink: https://myaap-ansible-automation-platform.apps.hub.lab.com/execution/jobs/playbook/{{ awx_job_id | default('n/a') }}/output"
-        slack_new_thread: false
-        slack_broadcast: false
+    #- name: Post to Slack
+    #  ansible.builtin.include_tasks: tasks/slack_notify.yml
+    #  when: notify_slack | bool
+    #  vars:
+    #    slack_status: completed
+    #    slack_title: "Latest CVE in TPA: {{ tpa_latest_cve.id }}"
+    #    slack_text: "{{ tpa_latest_cve.title | default('', true) }}\nPublished: {{ tpa_latest_cve.published | default('n/a', true) }}\n\nCheck the AAP job output for details.\nLink: https://myaap-ansible-automation-platform.apps.hub.lab.com/execution/jobs/playbook/{{ awx_job_id | default('n/a') }}/output"
+    #    slack_new_thread: false
+    #    slack_broadcast: false
