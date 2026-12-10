@@ -26,7 +26,8 @@
   vars:
     ai_risk_result: {}
     ai_input: {}
-    approval_url: "https://automation-orchestrator-automation-orchestrator.apps.hub.lab.com/approvals"
+    #approval_url: "https://automation-orchestrator-automation-orchestrator.apps.hub.lab.com/approvals"
+    approval_url: "https://automation-orchestrator-automation-orchestrator.apps.hub.lab.com/executions/{{ execution_id}}"
     aap_job_url: "https://myaap-ansible-automation-platform.apps.hub.lab.com/execution/jobs/playbook/{{ awx_job_id | default('n/a') }}/output"
     slack_enabled: true
     slack_status: paused               # the workflow now waits for the expert
