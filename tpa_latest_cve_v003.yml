@@ -518,6 +518,14 @@
                        if use_window | bool else {})
              | combine({'cve_id': tpa_latest_cve.id} if publish_cve_id | bool and tpa_latest_cve else {}) }}
 
+    - name: Publish result to downstream workflow nodes
+      ansible.builtin.set_facts:
+        data: >-
+          {{ {'tpa_latest_cve': tpa_latest_cve, 'tpa_cve_list': tpa_cve_list}
+             | combine({'tpa_cve_count': tpa_cve_list | length, 'tpa_cve_window': window_text}
+                       if use_window | bool else {})
+             | combine({'cve_id': tpa_latest_cve.id} if publish_cve_id | bool and tpa_latest_cve else {}) }}
+
     - name: data
       debug: var=data
 
