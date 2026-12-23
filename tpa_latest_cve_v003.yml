@@ -518,6 +518,11 @@
                        if use_window | bool else {})
              | combine({'cve_id': tpa_latest_cve.id} if publish_cve_id | bool and tpa_latest_cve else {}) }}
 
+    - name: tpa_latest_cve
+      debug:
+        var: data
+
+
     #- name: Post to Slack
     #  ansible.builtin.include_tasks: tasks/slack_notify.yml
     #  when: notify_slack | bool
