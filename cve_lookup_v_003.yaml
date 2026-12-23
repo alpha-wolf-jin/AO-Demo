@@ -1,0 +1,1291 @@
+---
+# cve_lookup.yml - look up CVEs across public sources and emit normalised JSON records.
+#
+# Usage:
+#   ansible-playbook cve_lookup.yml                              every CVE published today
+#   ansible-playbook cve_lookup.yml -e cve_date=yesterday        every CVE published yesterday
+#   ansible-playbook cve_lookup.yml -e cve_date=2026-12-22       every CVE published that day
+#   ansible-playbook cve_lookup.yml -e cve_last_hours=3          published in the last 3 hours
+#   ansible-playbook cve_lookup.yml -e cve_date=yesterday -e cve_from=09:00 -e cve_to=12:00
+#                                                                only that part of the day
+#   ansible-playbook cve_lookup.yml -e cve_feeds=redhat          only CVEs Red Hat published today
+#   ansible-playbook cve_lookup.yml -e max_cves=5                quick trial run
+#
+#   One CVE (output unchanged, in cve_record):
+#   ansible-playbook cve_lookup.yml -e cve_id=CVE-2024-23334
+#   ansible-playbook cve_lookup.yml -e cve_id=CVE-2024-6387 -e "rh_products='Red Hat Enterprise Linux 9'"
+#
+# Output of a daily run:
+#   set_stats   cve_date, cve_period, cve_count, cve_ids, cve_summary (one short entry per CVE)
+#   file        {{ output_dir }}/cves_<period>.json with every full record (write_report=false: none)
+#   Do not use --limit / the AAP "Limit" field for a daily run: each CVE is a temporary host.
+#   All downloads run in parallel (fetch_workers), so forks only speed up the processing.
+#
+# Optional environment variables:
+#   GITHUB_TOKEN  raises the GitHub Advisory API limit from 60 to 5,000 requests/hour;
+#                 without it a daily run of more than 50 CVEs skips GitHub
+#   NVD_API_KEY   raises the NVD API limit from 5 to 50 requests per 30 seconds
+#
+# Trusted Profile Analyzer (TPA):
+#   TPA_PASSWORD  password for tpa_username; without it the TPA lookup is skipped
+#   TPA_USERNAME  overrides the default user (user1)
+#   TPA_URL       overrides the default TPA address
+#   CLI:  read -rs TPA_PASSWORD && export TPA_PASSWORD
+#   AAP:  custom credential type with a secret field, injected as env var TPA_PASSWORD
+#   Turn the lookup off with -e query_tpa=false
+#
+# Sources (all optional - the record is built from whichever ones answer):
+#   CVE.org        title, description, CNA/ADP CVSS, CPEs, solutions, workarounds, CISA KEV + SSVC
+#   NVD            description fallback, vulnerable CPE matches, NVD CVSS, CWE, CISA KEV fields
+#   GitHub (GHSA)  ecosystem, repository URL, vulnerable ranges, first patched version
+#   OSV.dev        package URLs, affected and fixed versions
+#   Red Hat        RPM purls, product CPEs, severity, statement, mitigation, RHSA, fix state
+#   FIRST EPSS     probability of exploitation in the next 30 days
+#   TPA            your own SBOMs affected by the CVE, plus the advisories TPA has ingested
+#
+# Controller requirements: ansible-core only (no jmespath / extra collections).
+
+# ======================================================================= 1/3
+- name: Find the CVEs published on the chosen day
+  hosts: all
+  gather_facts: false
+
+  vars: &lookup_vars
+    # Empty = daily run: look up every CVE published on cve_date.
+    cve_id: ""
+    cve_date: today              # today, yesterday or YYYY-MM-DD; empty = today
+    # Optional part of the day, 24-hour HH:MM in the cve_utc_offset time zone. In a YAML/JSON
+    # variables box write them in quotes ("10:00"). NVD gives exact times; Red Hat usually gives
+    # only a date, which counts as 00:00 UTC (08:00 in Singapore).
+    cve_from: ""
+    cve_to: ""
+    cve_last_hours: 0            # e.g. 3 = the last 3 hours; used instead of the date and times
+    fetch_workers: 20            # parallel downloads
+    cve_utc_offset: "+08:00"     # time zone that decides when "today" starts (Singapore)
+    cve_feeds: nvd,redhat        # where the day's CVE list comes from
+    max_cves: 0                  # 0 = no limit
+    publish_full_records: false  # true = also put every full record in set_stats (large)
+    # Limit Red Hat advisories / product status to these products (substring match).
+    # List, or comma-separated string from the CLI. Empty = all products.
+    rh_products: []
+    query_epss: true
+    output_dir: "{{ playbook_dir }}/cve_reports"
+    write_report: true
+    http_timeout: 30
+    github_token: "{{ lookup('ansible.builtin.env', 'GITHUB_TOKEN') | default('', true) }}"
+    nvd_api_key: "{{ lookup('ansible.builtin.env', 'NVD_API_KEY') | default('', true) }}"
+
+    # Red Hat Trusted Profile Analyzer. Never put the password in this file.
+    query_tpa: true
+    tpa_url: >-
+      {{ lookup('ansible.builtin.env', 'TPA_URL')
+         | default('https://tpa.apps.cluster-df447.dyn.redhatworkshops.io', true) }}
+    tpa_username: "{{ lookup('ansible.builtin.env', 'TPA_USERNAME') | default('user1', true) }}"
+    tpa_password: "{{ lookup('ansible.builtin.env', 'TPA_PASSWORD') | default('', true) }}"
+    tpa_validate_certs: true
+    # Read from the TPA web page when empty (Keycloak realm URL and client ID).
+    tpa_issuer_url: ""
+    tpa_client_id: ""
+
+    gh_headers: >-
+      {{ {'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'}
+         | combine({'Authorization': 'Bearer ' ~ github_token} if github_token | length > 0 else {}) }}
+
+    # Downloads many URLs in parallel (Python standard library only). stdin: {"workers", "verify",
+    # "requests": [{"key", "urls", "headers"}]}. URLs of one request are tried in order until one
+    # returns a JSON object or list. stdout: {key: [{"status", "json"}, ...]}
+    fetch_script: |
+      import json, ssl, sys, time
+      import urllib.error, urllib.request
+      from concurrent.futures import ThreadPoolExecutor
+      job = json.load(sys.stdin)
+      ctx = ssl.create_default_context()
+      if not job["verify"]:
+          ctx.check_hostname = False
+          ctx.verify_mode = ssl.CERT_NONE
+      def get(url, headers):
+          status = -1
+          for attempt in range(3):
+              wait = 2 * (attempt + 1)
+              try:
+                  req = urllib.request.Request(url, headers=dict({"User-Agent": "ansible-cve-lookup"}, **headers))
+                  with urllib.request.urlopen(req, timeout=job["timeout"], context=ctx) as resp:
+                      body = resp.read()
+                      try:
+                          return dict(status=resp.status, json=json.loads(body))
+                      except ValueError:
+                          return dict(status=resp.status)
+              except urllib.error.HTTPError as err:
+                  status = err.code
+                  if status not in (429, 500, 502, 503, 504):
+                      break
+                  retry_after = err.headers.get("Retry-After", "")
+                  if retry_after.isdigit():
+                      wait = min(int(retry_after), 30)
+              except Exception:
+                  status = -1
+              if attempt < 2:
+                  time.sleep(wait)
+          return dict(status=status)
+      def run(item):
+          tries = []
+          for url in item["urls"]:
+              tries.append(get(url, item.get("headers") or dict()))
+              if isinstance(tries[-1].get("json"), (dict, list)) and tries[-1]["status"] == 200:
+                  break
+          return item["key"], tries
+      with ThreadPoolExecutor(max_workers=max(1, int(job["workers"]))) as pool:
+          json.dump(dict(pool.map(run, job["requests"])), sys.stdout)
+
+    # GitHub advisory ecosystem names -> OSV / purl-style names
+    ghsa_ecosystem_map:
+      pip: PyPI
+      npm: npm
+      maven: Maven
+      go: Go
+      nuget: NuGet
+      rubygems: RubyGems
+      composer: Packagist
+      rust: crates.io
+      erlang: Hex
+      pub: Pub
+      swift: SwiftURL
+      actions: GitHub Actions
+
+    # Files to scan in a repository to see whether it depends on the affected package
+    manifest_files_by_ecosystem:
+      PyPI: [requirements.txt, pyproject.toml, setup.py, setup.cfg, Pipfile, Pipfile.lock, poetry.lock, uv.lock]
+      npm: [package.json, package-lock.json, yarn.lock, pnpm-lock.yaml]
+      Maven: [pom.xml, build.gradle, build.gradle.kts, gradle.lockfile]
+      Go: [go.mod, go.sum]
+      NuGet: ["*.csproj", packages.config, packages.lock.json, Directory.Packages.props]
+      RubyGems: [Gemfile, Gemfile.lock, "*.gemspec"]
+      Packagist: [composer.json, composer.lock]
+      crates.io: [Cargo.toml, Cargo.lock]
+      Hex: [mix.exs, mix.lock]
+      Pub: [pubspec.yaml, pubspec.lock]
+      SwiftURL: [Package.swift, Package.resolved]
+      GitHub Actions: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+      Red Hat: [Containerfile, Dockerfile, "*.spec", "*.ks"]
+
+    cpe_part_names:
+      a: application
+      o: operating system
+      h: hardware
+
+  tasks:
+    - name: Build the day's CVE list
+      when: cve_id | default('', true) | string | trim | length == 0
+      run_once: true
+      block:
+        - name: Check daily-run settings
+          ansible.builtin.assert:
+            that:
+              - cve_date | default('', true) | string | trim | lower is match('^(today|yesterday|[0-9]{4}-[0-9]{2}-[0-9]{2})?$')
+              - cve_utc_offset is match('^[+-][0-9]{2}:[0-9]{2}$')
+              - feeds | length > 0
+              - feeds | difference(['nvd', 'redhat']) | length == 0
+              - cve_from | default('', true) | string | trim is match('^(([01][0-9]|2[0-3]):[0-5][0-9])?$')
+              - cve_to | default('', true) | string | trim is match('^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)?$')
+              - (cve_from | default('', true) | string | trim) < (cve_to | default('24:00', true) | string | trim)
+              - cve_last_hours | default(0, true) | string is match('^[0-9]+$')
+              - cve_last_hours | default(0, true) | int == 0 or (cve_from | default('', true) | string ~ cve_to | default('', true) | string) | length == 0
+              - ansible_limit is not defined
+            fail_msg: >-
+              Check cve_date (today, yesterday or YYYY-MM-DD), cve_from / cve_to ("HH:MM" in quotes,
+              from before to), cve_last_hours (whole number, not together with cve_from / cve_to),
+              cve_utc_offset (+08:00) and cve_feeds (nvd, redhat).
+              A daily run also cannot be combined with --limit / the AAP "Limit" field.
+            quiet: true
+          vars:
+            feeds: "{{ cve_feeds.split(',') | map('trim') | select | list }}"
+
+        - name: Work out the day
+          ansible.builtin.set_fact:
+            offset_seconds: "{{ secs }}"
+            day: >-
+              {{ wanted if wanted not in ['', 'today', 'yesterday']
+                 else '%Y-%m-%d' | strftime(now().timestamp() | int + secs | int
+                                            - (86400 if wanted == 'yesterday' else 0), utc=true) }}
+            feeds: "{{ cve_feeds.split(',') | map('trim') | select | list }}"
+          vars:
+            wanted: "{{ cve_date | default('', true) | string | trim | lower }}"
+            secs: >-
+              {{ (cve_utc_offset[1:3] | int * 3600 + cve_utc_offset[4:6] | int * 60)
+                 * (-1 if cve_utc_offset[0] == '-' else 1) }}
+
+        - name: Work out the period
+          ansible.builtin.set_fact:
+            period_start: "{{ t_start }}"
+            period_end: "{{ t_end }}"
+            whole_day: "{{ last_hours | int == 0 and (t_end | int - t_start | int) == 86399 }}"
+            period: >-
+              {{ day if last_hours | int == 0 and (t_end | int - t_start | int) == 86399
+                 else '%Y-%m-%d %H:%M' | strftime(t_start | int + offset_seconds | int, utc=true) ~ ' to '
+                      ~ '%Y-%m-%d %H:%M' | strftime(t_end | int + 1 + offset_seconds | int, utc=true) }}
+            day_before: "{{ '%Y-%m-%d' | strftime(t_start | int - 86400, utc=true) if last_hours | int > 0 else '%Y-%m-%d' | strftime(midnight | int + offset_seconds | int - 86400, utc=true) }}"
+          vars:
+            last_hours: "{{ cve_last_hours | default(0, true) | int }}"
+            from_hm: "{{ cve_from | default('00:00', true) | string | trim }}"
+            to_hm: "{{ cve_to | default('24:00', true) | string | trim }}"
+            midnight: "{{ ((day ~ ' 00:00:00') | to_datetime - '1970-01-01 00:00:00' | to_datetime).total_seconds() | int - offset_seconds | int }}"
+            t_start: >-
+              {{ now().timestamp() | int - last_hours | int * 3600 if last_hours | int > 0
+                 else midnight | int + from_hm[:2] | int * 3600 + from_hm[3:] | int * 60 }}
+            t_end: >-
+              {{ now().timestamp() | int if last_hours | int > 0
+                 else midnight | int + to_hm[:2] | int * 3600 + to_hm[3:] | int * 60 - 1 }}
+
+        - name: List the day's CVEs from NVD (full records, so no per-CVE NVD call is needed)
+          ansible.builtin.uri:
+            url: >-
+              https://services.nvd.nist.gov/rest/json/cves/2.0?pubStartDate={{
+              '%Y-%m-%dT%H:%M:%S' | strftime(period_start | int, utc=true) }}.000%2B00:00&pubEndDate={{
+              '%Y-%m-%dT%H:%M:%S' | strftime(period_end | int, utc=true) }}.999%2B00:00
+            headers: "{{ {'apiKey': nvd_api_key} if nvd_api_key | length > 0 else {} }}"
+            return_content: true
+            timeout: "{{ [http_timeout | int, 60] | max }}"
+          register: nvd_feed_resp
+          until: nvd_feed_resp.status | default(0) == 200
+          retries: 3
+          delay: 10
+          ignore_errors: true
+          when: "'nvd' in feeds"
+
+        - name: List the day's CVEs from Red Hat
+          ansible.builtin.uri:
+            url: "https://access.redhat.com/hydra/rest/securitydata/cve.json?after={{ day_before }}"
+            return_content: true
+            timeout: "{{ [http_timeout | int, 60] | max }}"
+          register: rh_feed_resp
+          until: rh_feed_resp.status | default(0) == 200
+          retries: 3
+          delay: 10
+          ignore_errors: true
+          when: "'redhat' in feeds"
+
+        - name: Merge the lists
+          ansible.builtin.set_fact:
+            nvd_by_id: "{{ dict(nvd_cves | map(attribute='id') | zip(nvd_cves)) }}"
+            day_cves: >-
+              {{ ((nvd_cves | map(attribute='id') | list)
+                  + (rh_period | from_json))
+                 | select('match', '^CVE-[0-9]{4}-[0-9]{4,}$') | unique | sort }}
+            # An incomplete list is reported, never passed off as "no CVEs today".
+            feed_problems: >-
+              {{ (['nvd: HTTP ' ~ (nvd_feed_resp.status | default('error'))]
+                  if 'nvd' in feeds and nvd_feed_resp.status | default(0) != 200 else [])
+                 + (['nvd: only ' ~ (nvd_cves | length) ~ ' of ' ~ nvd_feed_resp.json.totalResults ~ ' CVEs returned']
+                    if nvd_feed_resp.json.totalResults | default(0) | int > nvd_cves | length else [])
+                 + (['redhat: HTTP ' ~ (rh_feed_resp.status | default('error'))]
+                    if 'redhat' in feeds and rh_feed_resp.status | default(0) != 200 else []) }}
+          vars:
+            nvd_cves: "{{ (nvd_feed_resp.json | default({})).vulnerabilities | default([]) | map(attribute='cve') | list }}"
+            rh_cves: "{{ rh_feed_resp.json | default([], true) }}"
+            utc_from: "{{ '%Y-%m-%dT%H:%M:%S' | strftime(period_start | int, utc=true) }}"
+            utc_to: "{{ '%Y-%m-%dT%H:%M:%S' | strftime(period_end | int, utc=true) }}"
+            rh_period: >-
+              {%- set ids = [] -%}
+              {%- for c in rh_cves -%}
+              {%- set at = c.public_date | default('', true) | string -%}
+              {%- if (whole_day | bool and at[:10] == day) or (not (whole_day | bool) and utc_from <= at[:19] <= utc_to) -%}
+              {%- set _ = ids.append(c.CVE) -%}
+              {%- endif -%}
+              {%- endfor -%}
+              {{ ids | to_json }}
+
+        - name: Stop when no list could be read
+          ansible.builtin.fail:
+            msg: "Could not get the CVE list for {{ period }}: {{ feed_problems | join('; ') }}"
+          when: feed_problems | select('search', ' HTTP ') | list | length == feeds | length
+
+        - name: Show what will be looked up
+          ansible.builtin.debug:
+            msg: >-
+              {{ day_cves | length }} CVEs published {{ period }} (UTC{{ cve_utc_offset }}){{
+              ', looking up the first ' ~ max_cves if 0 < max_cves | int < day_cves | length else '' }}{{
+              '. INCOMPLETE LIST - ' ~ (feed_problems | join('; ')) if feed_problems else '' }}
+
+        - name: Choose the CVEs to look up
+          ansible.builtin.set_fact:
+            queue: "{{ day_cves[:max_cves | int] if max_cves | int > 0 else day_cves }}"
+            fetch_python: >-
+              {{ ansible_python_interpreter if ansible_python_interpreter | default('') is match('^/')
+                 else (ansible_facts | default({})).discovered_interpreter_python | default('/usr/bin/python3') }}
+
+        # If this step fails, the lookups below fall back to one request at a time.
+        - name: Download CVE.org, Red Hat, GitHub, OSV and EPSS data in parallel
+          ansible.builtin.command:
+            argv: ["{{ fetch_python }}", "-c", "{{ fetch_script }}"]
+            stdin: "{{ {'workers': fetch_workers | int, 'timeout': http_timeout | int, 'verify': true, 'requests': reqs | from_json} | to_json }}"
+          register: public_fetch
+          changed_when: false
+          failed_when: false
+          no_log: true
+          when: queue | length > 0
+          vars:
+            with_github: "{{ github_token | length > 0 or queue | length <= 50 }}"
+            nvd_headers: "{{ {'apiKey': nvd_api_key} }}"
+            reqs: >-
+              {%- set rows = [] -%}
+              {%- for c in queue -%}
+              {%- set _ = rows.append({'key': 'cveorg ' ~ c, 'urls': ['https://cveawg.mitre.org/api/cve/' ~ c]}) -%}
+              {%- set _ = rows.append({'key': 'rh ' ~ c, 'urls': ['https://access.redhat.com/hydra/rest/securitydata/cve/' ~ c ~ '.json']}) -%}
+              {%- set _ = rows.append({'key': 'osv ' ~ c, 'urls': ['https://api.osv.dev/v1/vulns/' ~ c]}) -%}
+              {%- if with_github | bool -%}
+              {%- set _ = rows.append({'key': 'ghsa ' ~ c, 'urls': ['https://api.github.com/advisories?cve_id=' ~ c ~ '&per_page=100'], 'headers': gh_headers}) -%}
+              {%- endif -%}
+              {%- if query_epss | bool -%}
+              {%- set _ = rows.append({'key': 'epss ' ~ c, 'urls': ['https://api.first.org/data/v1/epss?cve=' ~ c]}) -%}
+              {%- endif -%}
+              {%- if nvd_api_key | length > 0 and c not in nvd_by_id -%}
+              {%- set _ = rows.append({'key': 'nvd ' ~ c, 'urls': ['https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=' ~ c], 'headers': nvd_headers}) -%}
+              {%- endif -%}
+              {%- endfor -%}
+              {{ rows | to_json }}
+
+        # ---------------------------------------------- Trusted Profile Analyzer
+        # One login for the whole run, right before the answers are downloaded.
+        - &tpa_init
+          name: Initialise TPA state
+          ansible.builtin.set_fact:
+            tpa_base: "{{ tpa_url | trim | regex_replace('/+$', '') }}"
+            tpa_token: ""
+            tpa_env: {}
+            tpa_auth_required: true
+            tpa_problem: ""
+            src_tpa: {}
+            tpa_resp: {}
+
+        - &tpa_prepare
+          name: Prepare access to Trusted Profile Analyzer
+          when:
+            - query_tpa | bool
+            - tpa_base | length > 0
+          block:
+            - name: TPA - read web page (holds the login settings)
+              ansible.builtin.uri:
+                url: "{{ tpa_base }}/"
+                return_content: true
+                validate_certs: "{{ tpa_validate_certs | bool }}"
+                timeout: "{{ http_timeout }}"
+              register: tpa_index
+              failed_when: false
+
+            - name: TPA - decode login settings
+              ansible.builtin.set_fact:
+                tpa_env: "{{ (env_b64 | b64decode | from_json) if env_b64 | length > 0 else {} }}"
+              vars:
+                env_b64: >-
+                  {{ tpa_index.content | default('', true)
+                     | regex_findall('_env\s*=\s*"([A-Za-z0-9+/=]+)"') | first | default('') }}
+
+            - name: TPA - resolve Keycloak realm and client
+              ansible.builtin.set_fact:
+                tpa_issuer: "{{ tpa_issuer_url | default(tpa_env.OIDC_SERVER_URL | default(''), true) | regex_replace('/+$', '') }}"
+                tpa_client: "{{ tpa_client_id | default(tpa_env.OIDC_CLIENT_ID | default('frontend'), true) }}"
+                tpa_scope: "{{ tpa_env.OIDC_SCOPE | default('openid', true) }}"
+                tpa_auth_required: "{{ tpa_env.AUTH_REQUIRED | default('true') | string | lower != 'false' }}"
+
+            - name: TPA - log in
+              when:
+                - tpa_auth_required | bool
+                - tpa_password | string | length > 0
+                - tpa_issuer | length > 0
+              block:
+                - name: TPA - read OpenID Connect endpoints
+                  ansible.builtin.uri:
+                    url: "{{ tpa_issuer }}/.well-known/openid-configuration"
+                    return_content: true
+                    validate_certs: "{{ tpa_validate_certs | bool }}"
+                    timeout: "{{ http_timeout }}"
+                  register: tpa_oidc
+                  failed_when: false
+
+                - name: TPA - request token with username and password
+                  ansible.builtin.uri:
+                    url: "{{ tpa_oidc.json.token_endpoint }}"
+                    method: POST
+                    body_format: form-urlencoded
+                    body:
+                      grant_type: password
+                      client_id: "{{ tpa_client }}"
+                      username: "{{ tpa_username }}"
+                      password: "{{ tpa_password }}"
+                      scope: "{{ tpa_scope }}"
+                    return_content: true
+                    validate_certs: "{{ tpa_validate_certs | bool }}"
+                    timeout: "{{ http_timeout }}"
+                  register: tpa_direct
+                  failed_when: false
+                  no_log: true
+                  when: tpa_oidc.json.token_endpoint is defined
+
+                # TPA's stock Keycloak client has "direct access grants" off, which refuses the
+                # request above. Then log in the way the web UI does: authorization code + PKCE.
+                # Not tried after invalid_grant (wrong password), to avoid locking the account.
+                - name: TPA - log in through the Keycloak login page
+                  when:
+                    - tpa_oidc.json.authorization_endpoint is defined
+                    - tpa_direct.json.access_token is not defined
+                    - tpa_direct.json.error | default('') != 'invalid_grant'
+                  block:
+                    - name: TPA - generate PKCE verifier and state
+                      ansible.builtin.set_fact:
+                        tpa_verifier: "{{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['ascii_letters', 'digits']) }}"
+                        tpa_state: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+                      no_log: true
+
+                    - name: TPA - open login page
+                      ansible.builtin.uri:
+                        url: "{{ tpa_oidc.json.authorization_endpoint }}?{{ auth_query | urlencode }}"
+                        return_content: true
+                        validate_certs: "{{ tpa_validate_certs | bool }}"
+                        timeout: "{{ http_timeout }}"
+                      register: tpa_login_page
+                      failed_when: false
+                      no_log: true
+                      vars:
+                        b64url: ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_
+                        # base64url(sha256(verifier)): 256 bits + 2 padding bits = 43 characters
+                        challenge: >-
+                          {%- set n = (tpa_verifier | hash('sha256') | int(base=16)) * 4 -%}
+                          {%- for i in range(42, -1, -1) -%}{{ b64url[(n // 64 ** i) % 64] }}{%- endfor -%}
+                        auth_query:
+                          response_type: code
+                          client_id: "{{ tpa_client }}"
+                          redirect_uri: "{{ tpa_base }}"
+                          scope: "{{ tpa_scope }}"
+                          state: "{{ tpa_state }}"
+                          code_challenge: "{{ challenge }}"
+                          code_challenge_method: S256
+
+                    # The form is only accepted if it posts back to the same Keycloak realm.
+                    - name: TPA - submit login form
+                      ansible.builtin.uri:
+                        url: "{{ form_action }}"
+                        method: POST
+                        headers:
+                          Cookie: "{{ tpa_login_page.cookies_string | default('') }}"
+                        body_format: form-urlencoded
+                        body:
+                          username: "{{ tpa_username }}"
+                          password: "{{ tpa_password }}"
+                          credentialId: ""
+                        follow_redirects: none
+                        validate_certs: "{{ tpa_validate_certs | bool }}"
+                        timeout: "{{ http_timeout }}"
+                      register: tpa_login
+                      failed_when: false
+                      no_log: true
+                      vars:
+                        form_action: >-
+                          {{ tpa_login_page.content | default('', true)
+                             | regex_findall('<form[^>]*\saction="([^"]+)"')
+                             | map('replace', '&amp;', '&')
+                             | select('match', (tpa_issuer | regex_escape) ~ '/login-actions/')
+                             | first | default('') }}
+                      when: form_action | length > 0
+
+                    - name: TPA - exchange login code for token
+                      ansible.builtin.uri:
+                        url: "{{ tpa_oidc.json.token_endpoint }}"
+                        method: POST
+                        body_format: form-urlencoded
+                        body:
+                          grant_type: authorization_code
+                          client_id: "{{ tpa_client }}"
+                          redirect_uri: "{{ tpa_base }}"
+                          code: "{{ login_code | urldecode }}"
+                          code_verifier: "{{ tpa_verifier }}"
+                        return_content: true
+                        validate_certs: "{{ tpa_validate_certs | bool }}"
+                        timeout: "{{ http_timeout }}"
+                      register: tpa_code
+                      failed_when: false
+                      no_log: true
+                      vars:
+                        location: "{{ tpa_login.location | default('', true) }}"
+                        login_code: "{{ location | regex_findall('[?&]code=([^&#]+)') | first | default('') }}"
+                      when:
+                        - login_code | length > 0
+                        - ('state=' ~ tpa_state) in location
+
+                - name: TPA - keep token
+                  ansible.builtin.set_fact:
+                    tpa_token: "{{ tpa_direct.json.access_token | default(tpa_code.json.access_token | default('')) }}"
+                  no_log: true
+
+            - name: TPA - note why it cannot be asked, if so
+              ansible.builtin.set_fact:
+                tpa_problem: >-
+                  {{ '' if tpa_token | length > 0 or not (tpa_auth_required | bool)
+                     else 'unreachable' if tpa_index.status | default(-1) | int < 1
+                     else 'skipped: TPA_PASSWORD is not set' if tpa_password | string | length == 0
+                     else 'login failed: Keycloak address not found, set tpa_issuer_url' if tpa_issuer | length == 0
+                     else 'login failed: ' ~ login_error }}
+              vars:
+                login_error: >-
+                  {{ (tpa_direct.json | default({})).error_description | default('')
+                     if (tpa_direct.json | default({})).error | default('') == 'invalid_grant'
+                     else 'Keycloak did not accept the login for ' ~ tpa_username }}
+
+        # API v3 is current; releases before 0.6 of the upstream project only have v2.
+        - name: TPA - download all answers in parallel
+          ansible.builtin.command:
+            argv: ["{{ fetch_python }}", "-c", "{{ fetch_script }}"]
+            stdin: "{{ {'workers': [fetch_workers | int, 10] | min, 'timeout': http_timeout | int, 'verify': tpa_validate_certs | bool, 'requests': reqs | from_json} | to_json }}"
+          register: tpa_fetch
+          changed_when: false
+          failed_when: false
+          no_log: true
+          when:
+            - queue | length > 0
+            - query_tpa | bool
+            - tpa_base | length > 0
+            - tpa_problem | length == 0
+          vars:
+            tpa_headers: >-
+              {{ {'Accept': 'application/json'}
+                 | combine({'Authorization': 'Bearer ' ~ tpa_token} if tpa_token | length > 0 else {}) }}
+            reqs: >-
+              {%- set rows = [] -%}
+              {%- for c in queue -%}
+              {%- set _ = rows.append({'key': c, 'headers': tpa_headers,
+                    'urls': [tpa_base ~ '/api/v3/vulnerability/' ~ c, tpa_base ~ '/api/v2/vulnerability/' ~ c]}) -%}
+              {%- endfor -%}
+              {{ rows | to_json }}
+
+        - name: Sort the downloads by CVE
+          ansible.builtin.set_fact:
+            queue_items: "{{ items | from_json }}"
+          no_log: true
+          vars:
+            public: "{{ public_fetch.stdout | from_json if public_fetch.rc | default(1) == 0 else {} }}"
+            tpa_data: "{{ tpa_fetch.stdout | from_json if tpa_fetch.rc | default(1) == 0 else {} }}"
+            items: >-
+              {%- set pub = public -%}{%- set tpa = tpa_data -%}{%- set nvd = nvd_by_id -%}
+              {%- set rows = [] -%}
+              {%- for c in queue -%}
+              {%- set src = {} -%}
+              {%- for k in ['cveorg', 'rh', 'osv', 'ghsa', 'epss', 'nvd'] if (k ~ ' ' ~ c) in pub -%}
+              {%- set _ = src.update({k: pub[k ~ ' ' ~ c] | last}) -%}
+              {%- endfor -%}
+              {%- if c in tpa -%}{%- set _ = src.update({'tpa': tpa[c]}) -%}{%- endif -%}
+              {%- set _ = rows.append({'id': c, 'src': src, 'nvd': nvd[c] | default({})}) -%}
+              {%- endfor -%}
+              {{ rows | to_json }}
+
+        # Each CVE becomes a temporary host, so one bad
+        # record cannot stop the others.
+        - name: Queue the CVEs
+          ansible.builtin.add_host:
+            name: "{{ item.id }}"
+            groups: cve_batch
+            batch_cve_id: "{{ item.id }}"
+            batch_nvd: "{{ item.nvd }}"
+            batch_src: "{{ item.src }}"
+            batch_downloaded: "{{ public_fetch.rc | default(1) == 0 }}"
+            batch_tpa_problem: "{{ tpa_problem }}"
+            ansible_host: "{{ ansible_host | default(inventory_hostname) }}"
+            ansible_connection: "{{ ansible_connection | default('local' if inventory_hostname in ['localhost', '127.0.0.1'] else omit) }}"
+            ansible_port: "{{ ansible_port | default(omit) }}"
+            ansible_user: "{{ ansible_user | default(omit) }}"
+            ansible_ssh_private_key_file: "{{ ansible_ssh_private_key_file | default(omit) }}"
+            ansible_python_interpreter: "{{ ansible_python_interpreter | default((ansible_facts | default({})).discovered_interpreter_python | default(omit)) }}"
+          loop: "{{ queue_items }}"
+          loop_control:
+            label: "{{ item.id }}"
+          changed_when: false
+
+# ======================================================================= 2/3
+- name: CVE detail lookup
+  hosts: "{{ 'all' if cve_id | default('', true) | string | trim | length > 0 else 'cve_batch' }}"
+  gather_facts: false
+
+  vars:
+    <<: *lookup_vars
+    is_batch: "{{ batch_cve_id is defined }}"
+    # Daily run: this CVE's NVD record and the answers downloaded in the first play
+    nvd_from_feed: "{{ batch_nvd | default({}) }}"
+    prefetched: "{{ batch_src | default({}) }}"
+    downloaded: "{{ batch_downloaded | default(false) }}"
+
+  tasks:
+    # ------------------------------------------------------------------ input
+    - name: Normalise inputs
+      ansible.builtin.set_fact:
+        cve: "{{ batch_cve_id | default(cve_id) | string | trim | upper }}"
+        rh_product_filter: >-
+          {{ (rh_products.split(',') if rh_products is string else rh_products)
+             | map('trim') | select | list }}
+
+    - name: Validate CVE ID format
+      ansible.builtin.assert:
+        that:
+          - cve is match('^CVE-[0-9]{4}-[0-9]{4,}$')
+        fail_msg: "Invalid or missing cve_id '{{ cve_id }}'. Example: -e cve_id=CVE-2024-23334"
+        quiet: true
+
+    # ---------------------------------------------------------------- queries
+    - name: Query CVE.org (CVE Services)
+      ansible.builtin.uri:
+        url: "https://cveawg.mitre.org/api/cve/{{ cve }}"
+        return_content: true
+        timeout: "{{ http_timeout }}"
+      register: cveorg_resp
+      failed_when: false
+      when: not (downloaded | bool)
+
+    - name: Query NVD API 2.0
+      ansible.builtin.uri:
+        url: "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId={{ cve }}"
+        headers: "{{ {'apiKey': nvd_api_key} if nvd_api_key | length > 0 else {} }}"
+        return_content: true
+        timeout: "{{ http_timeout }}"
+      register: nvd_resp
+      until: nvd_resp.status | default(0) in [200, 404]
+      retries: 3
+      delay: 10
+      ignore_errors: true   # NVD rate-limits (403/503); continue with other sources
+      when: not (is_batch | bool)
+
+    - name: Query GitHub Advisory Database
+      ansible.builtin.uri:
+        url: "https://api.github.com/advisories?cve_id={{ cve }}&per_page=100"
+        headers: "{{ gh_headers }}"
+        return_content: true
+        timeout: "{{ http_timeout }}"
+      register: ghsa_resp
+      failed_when: false
+      when: not (downloaded | bool) and (not (is_batch | bool) or github_token | length > 0 or groups['cve_batch'] | length <= 50)
+
+    - name: Query Red Hat Security Data API
+      ansible.builtin.uri:
+        url: "https://access.redhat.com/hydra/rest/securitydata/cve/{{ cve }}.json"
+        return_content: true
+        timeout: "{{ http_timeout }}"
+      register: rh_resp
+      failed_when: false
+      when: not (downloaded | bool)
+
+    - name: Query FIRST EPSS
+      ansible.builtin.uri:
+        url: "https://api.first.org/data/v1/epss?cve={{ cve }}"
+        return_content: true
+        timeout: "{{ http_timeout }}"
+      register: epss_resp
+      failed_when: false
+      when: query_epss | bool and not (downloaded | bool)
+
+    - name: Use the answers downloaded in the first play
+      ansible.builtin.set_fact:
+        cveorg_resp: "{{ prefetched.cveorg | default({}) }}"
+        rh_resp: "{{ prefetched.rh | default({}) }}"
+        ghsa_resp: "{{ prefetched.ghsa | default({}) }}"
+        epss_resp: "{{ prefetched.epss | default({}) }}"
+        nvd_resp: "{{ prefetched.nvd | default({}) }}"
+        osv_cve_resp: "{{ prefetched.osv | default({}) }}"
+      when: downloaded | bool
+
+    # ------------------------------------------------ Trusted Profile Analyzer
+    # A TPA problem never stops the play; the reason is reported in cve_record.tpa.status.
+    # A daily run already logged in and downloaded the TPA answers in the first play.
+    - *tpa_init
+
+    - name: Prepare TPA access (single CVE)
+      when: not (is_batch | bool)
+      run_once: true
+      block:
+        - *tpa_prepare
+
+    # API v3 is current; releases before 0.6 of the upstream project only have v2.
+    - name: TPA - query vulnerability
+      ansible.builtin.uri:
+        url: "{{ tpa_base }}/api/{{ item }}/vulnerability/{{ cve }}"
+        headers: "{{ {'Accept': 'application/json'}
+                     | combine({'Authorization': 'Bearer ' ~ tpa_token} if tpa_token | length > 0 else {}) }}"
+        return_content: true
+        validate_certs: "{{ tpa_validate_certs | bool }}"
+        timeout: "{{ http_timeout }}"
+      loop: [v3, v2]
+      register: tpa_resp
+      failed_when: false
+      no_log: true
+      when:
+        - not (is_batch | bool)
+        - query_tpa | bool
+        - tpa_base | length > 0
+        - tpa_token | length > 0 or not (tpa_auth_required | bool)
+
+    - name: TPA - keep vulnerability record
+      ansible.builtin.set_fact:
+        src_tpa: >-
+          {{ (prefetched.tpa | default(tpa_resp.results | default([])))
+             | selectattr('json', 'defined') | map(attribute='json')
+             | selectattr('identifier', 'defined') | first | default({}) }}
+
+    # ------------------------------------------------------------- normalise
+    - name: Keep only successful source payloads
+      ansible.builtin.set_fact:
+        src_cveorg: "{{ cveorg_resp.json if (cveorg_resp.status | default(0)) == 200 else {} }}"
+        src_nvd: >-
+          {{ nvd_from_feed if nvd_from_feed | length > 0
+             else nvd_resp.json.vulnerabilities[0].cve
+             if (nvd_resp.status | default(0)) == 200 and (nvd_resp.json.totalResults | default(0) | int) > 0
+             else {} }}
+        src_ghsa: "{{ ghsa_resp.json if (ghsa_resp.status | default(0)) == 200 else [] }}"
+        src_rh: "{{ rh_resp.json if (rh_resp.status | default(0)) == 200 else {} }}"
+        src_epss: >-
+          {{ epss_resp.json.data[0]
+             if (epss_resp.status | default(0)) == 200 and (epss_resp.json.data | default([]) | length) > 0
+             else {} }}
+
+    - name: Split CVE.org record and initialise accumulators
+      ansible.builtin.set_fact:
+        src_cna: "{{ src_cveorg.containers.cna | default({}) }}"
+        src_adp: "{{ src_cveorg.containers.adp | default([]) }}"
+        cve_state: "{{ src_cveorg.cveMetadata.state | default('UNKNOWN') }}"
+        pkg_purls: []
+        pkg_fixed: []
+        ghsa_ranges: []
+        rh_purls: []
+        rh_cpes: []
+        rh_advisories: []
+        rh_product_status: []
+        cvss_list: []
+
+    # ------------------------------------------------- open-source packages
+    # OSV's record for a CVE ID often has no package data; it lives on the GHSA / PYSEC alias.
+    - name: Query OSV by CVE ID (for its aliases)
+      ansible.builtin.uri:
+        url: "https://api.osv.dev/v1/vulns/{{ cve }}"
+        return_content: true
+        timeout: "{{ http_timeout }}"
+      register: osv_cve_resp
+      failed_when: false
+      when: not (downloaded | bool)
+
+    - name: Choose OSV advisory IDs to fetch (GHSA preferred, PYSEC as fallback)
+      ansible.builtin.set_fact:
+        osv_ids: >-
+          {{ ghsa_ids if ghsa_ids | length > 0 else (osv_aliases | select('match', '^PYSEC-') | list) }}
+      vars:
+        osv_aliases: "{{ osv_cve_resp.json.aliases | default([]) if (osv_cve_resp.status | default(0)) == 200 else [] }}"
+        ghsa_ids: >-
+          {{ ((src_ghsa | map(attribute='ghsa_id') | list)
+              + (osv_aliases | select('match', '^GHSA-') | list)) | unique }}
+
+    - name: Query OSV for each advisory
+      ansible.builtin.uri:
+        url: "https://api.osv.dev/v1/vulns/{{ item }}"
+        return_content: true
+        timeout: "{{ http_timeout }}"
+      loop: "{{ osv_ids }}"
+      register: osv_resp
+      failed_when: false
+
+    - name: Collect OSV affected-package entries
+      ansible.builtin.set_fact:
+        osv_affected: >-
+          {{ osv_resp.results | default([])
+             | selectattr('status', 'defined') | selectattr('status', 'eq', 200)
+             | map(attribute='json') | map(attribute='affected', default=[])
+             | flatten(levels=1) | list }}
+
+    - name: Build package URLs (highest affected version) and fixed versions from OSV
+      ansible.builtin.set_fact:
+        pkg_purls: "{{ pkg_purls + [item.package.purl ~ at_version] }}"
+        pkg_fixed: >-
+          {{ pkg_fixed
+             + (item.ranges | default([]) | map(attribute='events') | flatten(levels=1)
+                | selectattr('fixed', 'defined') | map(attribute='fixed')
+                | map('regex_replace', '^', item.package.name ~ '@') | list) }}
+      vars:
+        # OSV lists versions in text order (1.9.1 sorts after 1.24.1), so pick the max by
+        # version comparison. PEP 440 for PyPI; other ecosystems keep OSV's last entry.
+        at_version: >-
+          {%- set ns = namespace(v='') -%}
+          {%- if item.package.ecosystem | default('') == 'PyPI' -%}
+          {%- for x in item.versions | default([]) -%}
+          {%- if ns.v == '' or x is version(ns.v, '>', version_type='pep440') -%}{%- set ns.v = x -%}{%- endif -%}
+          {%- endfor -%}
+          {%- else -%}
+          {%- set ns.v = item.versions | default([]) | last | default('') -%}
+          {%- endif -%}
+          {{ ('@' ~ ns.v) if ns.v | length > 0 else '' }}
+      loop: "{{ osv_affected }}"
+      loop_control:
+        label: "{{ item.package.name | default('?') }}"
+      when: item.package.purl is defined
+
+    - name: Collect vulnerable ranges and first patched versions from GitHub
+      ansible.builtin.set_fact:
+        ghsa_ranges: "{{ ghsa_ranges + [item.package.name ~ ' ' ~ item.vulnerable_version_range | default('')] }}"
+        pkg_fixed: "{{ pkg_fixed + ([item.package.name ~ '@' ~ fpv] if fpv | length > 0 else []) }}"
+      vars:
+        fpv: >-
+          {{ (((item.first_patched_version | default('')).identifier | default(''))
+              if (item.first_patched_version | default('')) is mapping
+              else (item.first_patched_version | default('', true))) | string }}
+      loop: "{{ src_ghsa | map(attribute='vulnerabilities', default=[]) | flatten(levels=1) | list }}"
+      loop_control:
+        label: "{{ item.package.name | default('?') }}"
+      when: item.package.name is defined
+
+    # ---------------------------------------------------- RHEL / OS packages
+    - name: Red Hat fixed releases - RPM purls, CPEs and advisories
+      ansible.builtin.set_fact:
+        rh_purls: >-
+          {{ rh_purls
+             + (['pkg:rpm/redhat/' ~ nevr[0] ~ '@' ~ nevr[2] ~ '-' ~ nevr[3]
+                 ~ (('?epoch=' ~ nevr[1]) if nevr[1] not in ['', '0'] else '')]
+                if nevr | length == 4 else []) }}
+        rh_cpes: "{{ rh_cpes + ([item.cpe] if item.cpe is defined else []) }}"
+        rh_advisories: >-
+          {{ rh_advisories + [{'product': item.product_name | default(''),
+                               'advisory': item.advisory | default(''),
+                               'package': item.package | default(''),
+                               'release_date': item.release_date | default('')}] }}
+      vars:
+        # NEVR: openssl-1:3.0.7-27.el9 -> [name, epoch, version, release]
+        nevr: >-
+          {{ item.package | default('')
+             | regex_findall('^(.+)-(?:([0-9]+):)?([^-]+)-([^-]+)$') | first | default([]) }}
+        rh_keep: >-
+          {{ rh_product_filter | length == 0
+             or (rh_product_filter | select('in', item.product_name | default('')) | list | length > 0) }}
+      loop: "{{ src_rh.affected_release | default([]) }}"
+      loop_control:
+        label: "{{ item.product_name | default('?') }}"
+      when: rh_keep | bool
+
+    - name: Red Hat product fix state (affected / not affected / will not fix)
+      ansible.builtin.set_fact:
+        rh_product_status: >-
+          {{ rh_product_status + [{'product': item.product_name | default(''),
+                                   'package': item.package_name | default(''),
+                                   'fix_state': item.fix_state | default('')}] }}
+      vars:
+        rh_keep: >-
+          {{ rh_product_filter | length == 0
+             or (rh_product_filter | select('in', item.product_name | default('')) | list | length > 0) }}
+      loop: "{{ src_rh.package_state | default([]) }}"
+      loop_control:
+        label: "{{ item.product_name | default('?') }}"
+      when: rh_keep | bool
+
+    # ------------------------------------------------------------------ CVSS
+    # Order matters: the first entry becomes the headline cvss_score.
+    # Vendor (Red Hat) > CNA > ADP > NVD > GitHub.
+    - name: CVSS - Red Hat
+      ansible.builtin.set_fact:
+        cvss_list: >-
+          {{ cvss_list + [{'source': 'Red Hat', 'type': 'Vendor',
+                           'version': vec[5:8] if vec is match('^CVSS:') else '3.0',
+                           'score': src_rh.cvss3.cvss3_base_score | float,
+                           'vector': vec,
+                           'severity': src_rh.threat_severity | default('')}] }}
+      vars:
+        vec: "{{ src_rh.cvss3.cvss3_scoring_vector | default('') }}"
+      when: src_rh.cvss3.cvss3_base_score is defined
+
+    - name: CVSS - CVE.org CNA and ADP containers
+      ansible.builtin.set_fact:
+        cvss_list: >-
+          {{ cvss_list + [{'source': item.0.providerMetadata.shortName | default(item.0._role),
+                           'type': item.0._role,
+                           'version': m.version | default('') | string,
+                           'score': m.baseScore | float,
+                           'vector': m.vectorString | default(''),
+                           'severity': m.baseSeverity | default('')}] }}
+      vars:
+        cvss_key: "{{ ['cvssV4_0', 'cvssV3_1', 'cvssV3_0', 'cvssV2_0'] | select('in', item.1) | first | default('') }}"
+        m: "{{ item.1[cvss_key] if cvss_key | length > 0 else {} }}"
+      loop: >-
+        {{ ([src_cna | combine({'_role': 'CNA'})] + (src_adp | map('combine', {'_role': 'ADP'}) | list))
+           | subelements('metrics', skip_missing=true) }}
+      loop_control:
+        label: "{{ item.0.providerMetadata.shortName | default('?') }}"
+      when: cvss_key | length > 0
+
+    - name: CVSS - NVD (Primary always; Secondary only if not already listed)
+      ansible.builtin.set_fact:
+        cvss_list: >-
+          {{ cvss_list + [{'source': 'NVD' if item.source | default('') == 'nvd@nist.gov' else item.source | default('NVD'),
+                           'type': item.type | default(''),
+                           'version': item.cvssData.version | default('') | string,
+                           'score': item.cvssData.baseScore | float,
+                           'vector': item.cvssData.vectorString | default(''),
+                           'severity': item.cvssData.baseSeverity | default(item.baseSeverity | default(''))}] }}
+      loop: >-
+        {{ ['cvssMetricV40', 'cvssMetricV31', 'cvssMetricV30', 'cvssMetricV2']
+           | select('in', src_nvd.metrics | default({}))
+           | map('extract', src_nvd.metrics | default({}))
+           | flatten(levels=1) | sort(attribute='type') }}
+      loop_control:
+        label: "{{ item.source | default('?') }} {{ item.cvssData.version | default('') }}"
+      when: >-
+        item.type | default('Primary') == 'Primary'
+        or item.cvssData.vectorString | default('') not in (cvss_list | map(attribute='vector') | list)
+
+    - name: CVSS - GitHub advisories (only if vector not already listed)
+      ansible.builtin.set_fact:
+        cvss_list: >-
+          {{ cvss_list + [{'source': 'GitHub', 'type': 'GHSA',
+                           'version': s.vector_string[5:8] if s.vector_string | default('') is match('^CVSS:') else '',
+                           'score': s.score | float,
+                           'vector': s.vector_string | default(''),
+                           'severity': item.0.severity | default('')}] }}
+      vars:
+        s: >-
+          {{ (item.0.cvss_severities | default({}))[item.1]
+             | default(item.0.cvss | default({}) if item.1 == 'cvss_v3' else {}) }}
+      loop: "{{ src_ghsa | product(['cvss_v4', 'cvss_v3']) | list }}"
+      loop_control:
+        label: "{{ item.0.ghsa_id }} {{ item.1 }}"
+      when:
+        - (s.score | default(0, true) | float) > 0
+        - s.vector_string | default('') not in (cvss_list | map(attribute='vector') | list)
+
+    # ------------------------------------------------------------- derive
+    - name: Derive CPEs, references, CWEs and CISA ADP data
+      ansible.builtin.set_fact:
+        all_cpes: >-
+          {{ ((src_nvd.configurations | default([])
+               | map(attribute='nodes', default=[]) | flatten(levels=1)
+               | map(attribute='cpeMatch', default=[]) | flatten(levels=1)
+               | selectattr('vulnerable', 'defined') | selectattr('vulnerable')
+               | map(attribute='criteria') | list)
+             + (([src_cna] + src_adp)
+               | map(attribute='affected', default=[]) | flatten(levels=1)
+               | map(attribute='cpes', default=[]) | flatten(levels=1) | list)
+             + rh_cpes)
+             | unique }}
+        all_refs: >-
+          {{ ((src_cna.references | default([]) | map(attribute='url') | list)
+             + (src_ghsa | map(attribute='references', default=[]) | flatten(levels=1) | list)
+             + (src_nvd.references | default([]) | map(attribute='url') | list))
+             | unique }}
+        all_cwes: >-
+          {{ ((src_ghsa | map(attribute='cwes', default=[]) | flatten(levels=1)
+               | map(attribute='cwe_id', default='') | list)
+             + (src_nvd.weaknesses | default([]) | map(attribute='description', default=[])
+               | flatten(levels=1) | map(attribute='value', default='') | list)
+             + (src_cna.problemTypes | default([]) | map(attribute='descriptions', default=[])
+               | flatten(levels=1) | map(attribute='cweId', default='') | list)
+             + ([src_rh.cwe] if src_rh.cwe is defined else [])
+             + (src_tpa.cwes | default([], true)))
+             | select('match', '^CWE-[0-9]+$') | unique }}
+        adp_other: >-
+          {{ src_adp | map(attribute='metrics', default=[]) | flatten(levels=1)
+             | selectattr('other', 'defined') | map(attribute='other') | list }}
+
+    - name: Derive TPA status, advisories and SBOM exposure
+      ansible.builtin.set_fact:
+        tpa_status: >-
+          {{ 'disabled' if not (query_tpa | bool) or tpa_base | length == 0
+             else 'found' if src_tpa
+             else problem if problem | length > 0
+             else 'not found in TPA' if codes | length > 0 and codes | difference([404]) | length == 0
+             else 'query failed: HTTP ' ~ (codes | join(', ')) }}
+        tpa_advisories: >-
+          {%- set rows = [] -%}
+          {%- for a in src_tpa.advisories | default([]) -%}
+          {%- set top = a.scores | default([]) | sort(attribute='value', reverse=true) | first | default({}) -%}
+          {%- set _ = rows.append({
+                'id': a.document_id | default(a.identifier | default(''), true),
+                'issuer': (a.issuer | default({}, true)).name | default(''),
+                'title': a.title | default('', true),
+                'published': a.published | default('', true),
+                'modified': a.modified | default('', true),
+                'severity': top.severity | default(a.severity | default('', true), true),
+                'score': top.value | default(a.score | default('', true), true)}) -%}
+          {%- endfor -%}
+          {{ rows }}
+        tpa_sboms: >-
+          {%- set rows = [] -%}
+          {%- for a in src_tpa.advisories | default([]) -%}
+          {%- for b in a.sboms | default([], true) -%}
+          {%- for st, pkgs in (b.purl_statuses | default({}, true)).items() -%}
+          {%- set _ = rows.append({
+                'sbom': b.name | default(''),
+                'version': b.version | default('', true),
+                'sbom_id': b.id | default(''),
+                'status': st,
+                'advisory': a.document_id | default(a.identifier | default(''), true),
+                'purls': pkgs | map(attribute='purl') | unique | list}) -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ rows }}
+      vars:
+        codes: >-
+          {{ (prefetched.tpa | default(tpa_resp.results | default([]))) | selectattr('status', 'defined')
+             | map(attribute='status') | list | unique }}
+        problem: "{{ batch_tpa_problem | default(tpa_problem) }}"
+
+    - name: Determine ecosystem, repository, KEV and SSVC
+      ansible.builtin.set_fact:
+        eco: >-
+          {{ osv_affected[0].package.ecosystem
+               if osv_affected | length > 0 and osv_affected[0].package.ecosystem is defined
+             else (ghsa_ecosystem_map[src_ghsa[0].vulnerabilities[0].package.ecosystem]
+                     | default(src_ghsa[0].vulnerabilities[0].package.ecosystem)
+                   if src_ghsa | length > 0 and src_ghsa[0].vulnerabilities | default([]) | length > 0
+             else ('Red Hat'
+                   if (src_rh.affected_release | default([]) + src_rh.package_state | default([])) | length > 0
+             else ('CPE (' ~ (cpe_part_names[all_cpes[0].split(':')[2]] | default('unknown')) ~ ')'
+                   if all_cpes | length > 0 and all_cpes[0] is match('^cpe:2[.]3:')
+             else 'unknown'))) }}
+        repo_url: >-
+          {{ ((src_ghsa | map(attribute='source_code_location', default='') | select | list)
+             + (all_refs
+                | select('match', '^https://(github[.]com|gitlab[.]com|bitbucket[.]org)/[^/]+/[^/#?]+')
+                | reject('match', '^https://github[.]com/advisories/')
+                | map('regex_replace', '^(https://[^/]+/[^/]+/[^/#?]+).*$', '\\1')
+                | map('regex_replace', '[.]git$', '')
+                | list))
+             | first | default('') }}
+        kev_adp: "{{ adp_other | selectattr('type', 'eq', 'kev') | map(attribute='content') | first | default({}) }}"
+        ssvc_opts: >-
+          {{ {} | combine(adp_other | selectattr('type', 'eq', 'ssvc') | map(attribute='content')
+                          | map(attribute='options', default=[]) | first | default([])) }}
+
+    # ------------------------------------------------------------- assemble
+    - name: Assemble CVE record
+      ansible.builtin.set_fact:
+        cve_record:
+          cve_id: "{{ cve }}"
+          title: >-
+            {{ [src_cna.title | default(''),
+                src_ghsa | map(attribute='summary', default='') | first | default(''),
+                src_rh.bugzilla.description | default(''),
+                src_tpa.title | default('', true)]
+               | select | first | default('') | trim }}
+          description: >-
+            {{ [src_cna.descriptions | default([]) | selectattr('lang', 'match', '^en')
+                  | map(attribute='value') | first | default(''),
+                src_cna.rejectedReasons | default([]) | map(attribute='value') | first | default(''),
+                src_nvd.descriptions | default([]) | selectattr('lang', 'match', '^en')
+                  | map(attribute='value') | first | default(''),
+                src_ghsa | map(attribute='description', default='') | first | default(''),
+                src_rh.details | default([]) | first | default(''),
+                src_tpa.description | default('', true)]
+               | select | first | default('') | trim }}
+          ecosystem: "{{ eco }}"
+          purls: "{{ (pkg_purls + rh_purls) | unique }}"
+          cpes: "{{ all_cpes }}"
+          repository_url: "{{ repo_url }}"
+          references: "{{ all_refs }}"
+          affected_manifest_files: "{{ manifest_files_by_ecosystem[eco] | default([]) }}"
+          state: "{{ cve_state }}"
+          published: >-
+            {{ src_cveorg.cveMetadata.datePublished | default(src_nvd.published | default(''), true) }}
+          cwes: "{{ all_cwes }}"
+          # headline score = first entry of `cvss` (vendor-preferred); full list keeps every source
+          cvss_score: "{{ cvss_list[0].score if cvss_list | length > 0 else none }}"
+          cvss_score_source: "{{ cvss_list[0].source if cvss_list | length > 0 else '' }}"
+          severity: >-
+            {{ [cvss_list[0].severity if cvss_list | length > 0 else '',
+                src_ghsa | map(attribute='severity', default='') | first | default(''),
+                src_rh.threat_severity | default('')]
+               | select | first | default('') | upper }}
+          cvss: "{{ cvss_list | unique }}"
+          exploitation:
+            kev: "{{ src_nvd.cisaExploitAdd is defined or kev_adp | length > 0 }}"
+            kev_date_added: "{{ src_nvd.cisaExploitAdd | default(kev_adp.dateAdded | default('')) }}"
+            kev_due_date: "{{ src_nvd.cisaActionDue | default('') }}"
+            kev_required_action: "{{ src_nvd.cisaRequiredAction | default('') }}"
+            ssvc_exploitation: "{{ ssvc_opts.Exploitation | default('') }}"
+            ssvc_automatable: "{{ ssvc_opts.Automatable | default('') }}"
+            ssvc_technical_impact: "{{ ssvc_opts['Technical Impact'] | default('') }}"
+            epss: "{{ src_epss.epss | float if src_epss.epss is defined else none }}"
+            epss_percentile: "{{ src_epss.percentile | float if src_epss.percentile is defined else none }}"
+            epss_date: "{{ src_epss.date | default('') }}"
+          vendor_notes:
+            red_hat_statement: "{{ src_rh.statement | default('') | trim }}"
+            red_hat_mitigation: >-
+              {{ (((src_rh.mitigation | default('')).value | default(''))
+                  if (src_rh.mitigation | default('')) is mapping
+                  else (src_rh.mitigation | default('', true))) | string | trim }}
+            cna_workarounds: >-
+              {{ src_cna.workarounds | default([]) | selectattr('lang', 'match', '^en')
+                 | map(attribute='value') | list }}
+            cna_configurations: >-
+              {{ src_cna.configurations | default([]) | selectattr('lang', 'match', '^en')
+                 | map(attribute='value') | list }}
+          remediation:
+            fixed_versions: "{{ pkg_fixed | unique }}"
+            vulnerable_ranges: "{{ ghsa_ranges | unique }}"
+            cna_solutions: >-
+              {{ src_cna.solutions | default([]) | selectattr('lang', 'match', '^en')
+                 | map(attribute='value') | list }}
+            red_hat_products_filter: "{{ rh_product_filter }}"
+            red_hat_advisories: "{{ rh_advisories | unique }}"
+            red_hat_product_status: "{{ rh_product_status | unique }}"
+          tpa:
+            status: "{{ tpa_status }}"
+            url: "{{ (tpa_base ~ '/vulnerabilities/' ~ cve) if src_tpa else '' }}"
+            severity: >-
+              {{ (src_tpa.base_score | default({}, true)).severity
+                 | default(src_tpa.average_severity | default('', true), true) }}
+            score: >-
+              {{ (src_tpa.base_score | default({}, true)).value
+                 | default(src_tpa.average_score | default(none), true) }}
+            affected_sboms: >-
+              {{ tpa_sboms | selectattr('status', 'eq', 'affected') | map(attribute='sbom') | unique | list }}
+            sbom_status: "{{ tpa_sboms }}"
+            advisories: "{{ tpa_advisories }}"
+          sources: >-
+            {{ [('cve.org' if src_cveorg else ''),
+                ('nvd' if src_nvd else ''),
+                ('github-advisory' if src_ghsa else ''),
+                ('osv' if osv_affected else ''),
+                ('red-hat' if src_rh else ''),
+                ('tpa' if src_tpa else ''),
+                ('first-epss' if src_epss else '')]
+               | select | list }}
+          # Sources that could not be asked, so a gap is not mistaken for "nothing known"
+          source_errors: >-
+            {%- set rows = [] -%}
+            {%- for name, resp in [('cve.org', cveorg_resp), ('nvd', nvd_resp), ('github-advisory', ghsa_resp),
+                                   ('osv', osv_cve_resp), ('red-hat', rh_resp),
+                                   ('first-epss', epss_resp | default({}))] -%}
+            {%- if resp.status is defined and resp.status | int not in [200, 404] -%}
+            {%- set _ = rows.append(name ~ ': ' ~ ('HTTP ' ~ resp.status if resp.status | int > 0 else 'unreachable')) -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {%- if is_batch | bool and ghsa_resp.status is not defined -%}
+            {%- set _ = rows.append('github-advisory: skipped, GITHUB_TOKEN not set') -%}
+            {%- endif -%}
+            {%- if is_batch | bool and nvd_from_feed | length == 0 and nvd_resp.status is not defined -%}
+            {%- set _ = rows.append('nvd: not in the list for this period, not asked separately (NVD_API_KEY not set)') -%}
+            {%- endif -%}
+            {{ rows }}
+
+    - name: Fail when no source knows this CVE
+      ansible.builtin.fail:
+        msg: >-
+          {{ cve }} was not found in CVE.org, NVD, GitHub Advisory Database, Red Hat or TPA
+          (or every source was unreachable from this host).
+      when: cve_record.sources | reject('eq', 'first-epss') | list | length == 0
+
+    # --------------------------------------------------------------- output
+    - name: Show CVE record
+      ansible.builtin.debug:
+        var: cve_record
+      when: not (is_batch | bool)
+
+    - name: Publish record to downstream workflow nodes (AAP)
+      ansible.builtin.set_stats:
+        data:
+          cve_record: "{{ cve_record }}"
+      when: not (is_batch | bool)
+
+    #- name: Post to Slack
+    #  ansible.builtin.include_tasks: tasks/slack_notify.yml
+    #  vars:
+    #    slack_status: completed
+    #    slack_title: "{{ cve_record.cve_id }} - {{ cve_record.title }}"
+    #    slack_text: "{{ cve_record.description }}\n\nCheck the AAP job output for details.\nLink: https://myaap-ansible-automation-platform.apps.hub.lab.com/execution/jobs/playbook/{{ awx_job_id }}/output"
+    #    slack_new_thread: false
+    #    slack_broadcast: false
+
+# ======================================================================= 3/3
+- name: Summarise the day's CVEs
+  hosts: "{{ 'all' if cve_id | default('', true) | string | trim | length > 0 else 'all:!cve_batch' }}"
+  gather_facts: false
+
+  vars: *lookup_vars
+
+  tasks:
+    - name: Report on the daily run
+      when: cve_id | default('', true) | string | trim | length == 0
+      run_once: true
+      block:
+        - name: Collect the records
+          ansible.builtin.set_fact:
+            day_records: >-
+              {{ groups['cve_batch'] | default([]) | map('extract', hostvars)
+                 | selectattr('cve_record', 'defined') | map(attribute='cve_record')
+                 | rejectattr('sources', 'equalto', []) | list }}
+
+        # Most urgent first: hits your SBOMs, then known exploited, then CVSS score
+        - name: Build the summary
+          ansible.builtin.set_fact:
+            day_summary: >-
+              {%- set rows = [] -%}
+              {%- for c in day_records -%}
+              {%- set _ = rows.append({
+                    'cve_id': c.cve_id,
+                    'title': (c.title or c.description)[:120],
+                    'severity': c.severity,
+                    'cvss_score': c.cvss_score | default(0, true) | float,
+                    'kev': c.exploitation.kev | bool,
+                    'ecosystem': c.ecosystem,
+                    'affected_sboms': c.tpa.affected_sboms,
+                    'tpa_status': c.tpa.status,
+                    'red_hat': 'red-hat' in c.sources}) -%}
+              {%- endfor -%}
+              {%- set hit = rows | rejectattr('affected_sboms', 'equalto', []) | list -%}
+              {%- set rest = rows | selectattr('affected_sboms', 'equalto', []) | list -%}
+              {{ (hit | sort(attribute='cvss_score', reverse=true) | list)
+                 + (rest | selectattr('kev') | sort(attribute='cvss_score', reverse=true) | list)
+                 + (rest | rejectattr('kev') | sort(attribute='cvss_score', reverse=true) | list) }}
+            day_failed: "{{ groups['cve_batch'] | default([]) | difference(day_records | map(attribute='cve_id') | list) }}"
+            day_gaps: >-
+              {%- set all = day_records | map(attribute='source_errors') | flatten | list -%}
+              {%- set rows = [] -%}
+              {%- for e in all | unique -%}
+              {%- set _ = rows.append(e ~ ' (' ~ (all | select('equalto', e) | list | length) ~ ' CVEs)') -%}
+              {%- endfor -%}
+              {{ rows }}
+
+        - name: Show the day's CVEs
+          ansible.builtin.debug:
+            msg:
+              period: "{{ period }} (UTC{{ cve_utc_offset }})"
+              published: "{{ day_cves | length }}"
+              looked_up: "{{ day_records | length }}"
+              lookup_failed: "{{ day_failed }}"
+              list_problems: "{{ feed_problems }}"
+              source_problems: "{{ day_gaps }}"
+              tpa: "{{ dict(day_summary | groupby('tpa_status') | map('first') | zip(day_summary | groupby('tpa_status') | map('last') | map('length'))) }}"
+              cves: "{{ lines }}"
+          vars:
+            lines: >-
+              {%- set rows = [] -%}
+              {%- for c in day_summary -%}
+              {%- set _ = rows.append('%-16s %-9s %4s  %s%s%s' | format(
+                    c.cve_id, c.severity or '-', c.cvss_score if c.cvss_score | float > 0 else '-',
+                    '[AFFECTS ' ~ (c.affected_sboms | length) ~ ' SBOM] ' if c.affected_sboms else '',
+                    '[KEV] ' if c.kev | bool else '', c.title)) -%}
+              {%- endfor -%}
+              {{ rows }}
+
+        - name: Publish the day's CVEs to downstream steps
+          ansible.builtin.set_stats:
+            data: >-
+              {{ {'cve_date': day, 'cve_period': period, 'cve_count': day_summary | length,
+                  'cve_ids': day_summary | map(attribute='cve_id') | list,
+                  'cve_summary': day_summary, 'cve_lookup_failed': day_failed,
+                  'cve_list_problems': feed_problems}
+                 | combine({'cve_records': day_records} if publish_full_records | bool else {}) }}
+
+        - name: Save the full records
+          when: write_report | bool
+          delegate_to: localhost
+          connection: local
+          block:
+            - name: Create the report folder
+              ansible.builtin.file:
+                path: "{{ output_dir }}"
+                state: directory
+                mode: "0755"
+
+            - name: Write the report
+              ansible.builtin.copy:
+                content: "{{ day_records | to_nice_json }}\n"
+                dest: "{{ output_dir }}/cves_{{ period | replace(':', '') | replace(' ', '_') }}.json"
+                mode: "0644"
