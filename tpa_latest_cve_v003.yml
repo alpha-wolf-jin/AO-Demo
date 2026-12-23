@@ -1,0 +1,529 @@
+---
+# RHTPA - get the latest CVE, or list every CVE published in a time window
+# (native Ansible port of tpa-cve-list_v2.sh)
+#
+# Run:
+#   AAP: attach the RHTPA credential (rhtpa_url, rhtpa_user, rhtpa_user_password) to the job template
+#   CLI: ansible-playbook -i inventory tpa_latest_cve_v3.yml -e @secrets.yml --ask-vault-pass
+#   (optional) -e sort_by=published     # newest by published date instead of highest CVE number
+#   (optional) -e top_n=20              # how many to show in the list
+#
+# List every CVE published in a time window (any one of these turns it on; without them the
+# playbook shows the latest CVE and the top_n list, as before):
+#   -e cve_date=today                                         today | yesterday | YYYY-MM-DD
+#   -e cve_date=2026-12-22 -e cve_from=09:00 -e cve_to=12:00  part of a day (cve_to not included)
+#   -e cve_last_hours=3                                       the last 3 hours
+# Times are in cve_utc_offset. TPA does the filtering, so only matching CVEs are downloaded.
+# TPA can only list CVEs it has already imported.
+#
+# "Latest" has two meanings - pick one with sort_by:
+#   id         highest CVE number: year, then sequence (CVE-2026-10967 > CVE-2026-9999). Same as the script.
+#   published  most recent published date (CVEs without a date go last)
+# A time window is always listed newest published first, whatever sort_by says.
+#
+# The script read one page (limit=100), so it could miss the latest CVE once TPA holds more.
+# This playbook reads every page (up to max_items) before sorting. TPA returns "total": null,
+# so paging uses tasks/tpa_paged_get.yml, which reads until a page comes back short.
+#
+# Outputs (set_stats, for the next workflow node):
+#   tpa_latest_cve   {id, title, published}
+#   tpa_cve_list     top_n entries, newest first; with a time window: every CVE in the window
+#   tpa_cve_count    number of CVEs in the window             (time window only)
+#   tpa_cve_window   the window as text                       (time window only)
+#   cve_id           the latest CVE id (only if publish_cve_id=true), so cve_lookup / seed nodes pick it up
+#
+# Login - the first one supplied is used (AAP credential / vault file, never in plain vars):
+#   rhtpa_user + rhtpa_user_password   TPA user; realm and client are read from the TPA web page
+#   rhtpa_client_secret                secret of the rhtpa-cli client
+#   keycloak_admin_password            looks up the rhtpa-cli secret
+# rhtpa_url selects the TPA server. keycloak_host / realm / client_id only matter for the last two.
+
+- name: Get latest CVE from RHTPA
+  hosts: all
+  gather_facts: false
+
+  vars:
+    proxy_url: ""
+    no_proxy_hosts: "{{ rhtpa_host }},{{ keycloak_host }},{{ user_issuer | default('') | urlsplit('hostname') | default('', true) }},localhost,127.0.0.1"
+    rhtpa_url: https://server-trusted-profile-analyzer.apps.hub.lab.com   # set by the AAP credential
+    rhtpa_host: "{{ (rhtpa_url | trim | regex_replace('^https?://', '')).split('/')[0] }}"
+    keycloak_host: keycloak-keycloak.apps.hub.lab.com
+    realm: rhtpa
+    client_id: rhtpa-cli
+    keycloak_admin_user: admin
+    validate_certs: false              # mirrors curl -k; set true once CA is trusted
+    hide_secrets: false
+
+    sort_by: id                        # id | published
+    cve_only: true                     # ignore non-CVE identifiers (GHSA-..., etc.)
+    page_size: 100
+    max_items: 10000                   # safety cap on how many vulnerabilities are read
+    top_n: 10
+    publish_cve_id: false              # true = also publish cve_id for downstream nodes
+    notify_slack: true
+
+    # Optional time window on the published date. All empty / 0 = off.
+    cve_date: ""                       # today | yesterday | YYYY-MM-DD (empty with a time below = today)
+    cve_from: ""                       # "HH:MM", start of the window (empty = start of the day)
+    cve_to: ""                         # "HH:MM", end of the window (empty = end of the day)
+    cve_last_hours: 0                  # e.g. 3; used instead of cve_date / cve_from / cve_to
+    cve_utc_offset: "+08:00"           # time zone of the values above (Singapore)
+
+    _w_date: "{{ cve_date | default('', true) | string | trim | lower }}"
+    _w_from: "{{ cve_from | default('', true) | string | trim }}"
+    _w_to: "{{ cve_to | default('', true) | string | trim }}"
+    _w_hours: "{{ cve_last_hours | default(0, true) | string | trim }}"
+    use_user_login: "{{ rhtpa_user_password | default('', true) | string | length > 0 }}"
+    use_window: "{{ (_w_date ~ _w_from ~ _w_to) | length > 0 or _w_hours != '0' }}"
+
+  environment: >-
+    {{ {'https_proxy': proxy_url, 'http_proxy': proxy_url, 'no_proxy': no_proxy_hosts}
+       if proxy_url | length > 0 else {} }}
+
+  tasks:
+    - name: Check inputs
+      ansible.builtin.assert:
+        that:
+          - sort_by in ['id', 'published']
+          - >-
+            (use_user_login | bool and rhtpa_user | default('', true) | string | length > 0)
+            or (rhtpa_client_secret | default('') | length > 0) or (keycloak_admin_password | default('') | length > 0)
+          - rhtpa_host | length > 0
+        fail_msg: >-
+          sort_by must be 'id' or 'published', and a login must be supplied: rhtpa_user with
+          rhtpa_user_password (attach the RHTPA credential), rhtpa_client_secret or keycloak_admin_password.
+        quiet: true
+
+    # ---------- 0. Time window (optional) ----------
+    - name: Check time window
+      ansible.builtin.assert:
+        that:
+          - _w_date is match('^(today|yesterday|[0-9]{4}-[0-9]{2}-[0-9]{2})?$')
+          - _w_from is match('^(([01][0-9]|2[0-3]):[0-5][0-9])?$')
+          - _w_to is match('^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)?$')
+          - (_w_from | default('00:00', true) | string) < (_w_to | default('24:00', true) | string)
+          - _w_hours is match('^[0-9]+$')
+          - _w_hours == '0' or (_w_date ~ _w_from ~ _w_to) | length == 0
+          - cve_utc_offset is match('^[+-][0-9]{2}:[0-9]{2}$')
+        fail_msg: >-
+          Check cve_date (today, yesterday or YYYY-MM-DD), cve_from / cve_to ("HH:MM" in quotes, from
+          before to), cve_last_hours (whole number, not together with the others) and cve_utc_offset (+08:00).
+        quiet: true
+      when: use_window | bool
+
+    - name: Work out time window
+      ansible.builtin.set_fact:
+        window_start: "{{ w_start }}"
+        window_end: "{{ w_end }}"
+        window_offset: "{{ offset }}"
+        window_text: >-
+          {{ '%Y-%m-%d %H:%M' | strftime(w_start | int + offset | int, utc=true) }} to {{
+          '%Y-%m-%d %H:%M' | strftime(w_end | int + offset | int, utc=true) }} (UTC{{ cve_utc_offset }})
+      vars:
+        now_s: "{{ now().timestamp() | int }}"
+        offset: >-
+          {{ (cve_utc_offset[1:3] | int * 3600 + cve_utc_offset[4:6] | int * 60)
+             * (-1 if cve_utc_offset[0] == '-' else 1) }}
+        day: >-
+          {{ _w_date if _w_date not in ['', 'today', 'yesterday']
+             else '%Y-%m-%d' | strftime(now_s | int + offset | int
+                                        - (86400 if _w_date == 'yesterday' else 0), utc=true) }}
+        midnight: >-
+          {{ ((day ~ ' 00:00:00') | to_datetime - '1970-01-01 00:00:00' | to_datetime).total_seconds() | int
+             - offset | int }}
+        from_hm: "{{ _w_from | default('00:00', true) }}"
+        to_hm: "{{ _w_to | default('24:00', true) }}"
+        w_start: >-
+          {{ now_s | int - _w_hours | int * 3600 if _w_hours | int > 0
+             else midnight | int + from_hm[:2] | int * 3600 + from_hm[3:] | int * 60 }}
+        w_end: >-
+          {{ now_s | int if _w_hours | int > 0
+             else midnight | int + to_hm[:2] | int * 3600 + to_hm[3:] | int * 60 }}
+      when: use_window | bool
+
+    # ---------- 1. OIDC token ----------
+    # Always hidden from the log, whatever hide_secrets says: these tasks handle a user's password.
+    - name: Log in with the RHTPA user
+      when: use_user_login | bool
+      vars:
+        tpa_origin: "https://{{ rhtpa_host }}"
+      block:
+        - name: Read the TPA web page (holds the login settings)
+          ansible.builtin.uri:
+            url: "{{ tpa_origin }}/"
+            return_content: true
+            validate_certs: "{{ validate_certs }}"
+          register: tpa_page
+
+        - name: Read realm and client from the page
+          ansible.builtin.set_fact:
+            user_issuer: "{{ page_env.OIDC_SERVER_URL | default('') | regex_replace('/+$', '') }}"
+            user_client: "{{ page_env.OIDC_CLIENT_ID | default('frontend', true) }}"
+            user_scope: "{{ page_env.OIDC_SCOPE | default('openid', true) }}"
+          vars:
+            page_env: >-
+              {{ (tpa_page.content | regex_findall('_env\s*=\s*"([A-Za-z0-9+/=]+)"') | first | default('e30='))
+                 | b64decode | from_json }}
+
+        - name: Stop if the page has no login settings
+          ansible.builtin.fail:
+            msg: "{{ tpa_origin }} does not look like an RHTPA server (no login settings on the page). Check the RHTPA URL in the credential."
+          when: user_issuer | length == 0
+
+        - name: Read OpenID Connect endpoints
+          ansible.builtin.uri:
+            url: "{{ user_issuer }}/.well-known/openid-configuration"
+            validate_certs: "{{ validate_certs }}"
+          register: oidc
+
+        - name: Request token with username and password
+          ansible.builtin.uri:
+            url: "{{ oidc.json.token_endpoint }}"
+            method: POST
+            body_format: form-urlencoded
+            body:
+              grant_type: password
+              client_id: "{{ user_client }}"
+              username: "{{ rhtpa_user }}"
+              password: "{{ rhtpa_user_password }}"
+              scope: "{{ user_scope }}"
+            validate_certs: "{{ validate_certs }}"
+          register: direct_tok
+          failed_when: false
+          no_log: true
+
+        # TPA's stock Keycloak client has "direct access grants" off, which refuses the request
+        # above. Then log in the way the web UI does: login page, authorization code, PKCE.
+        # Not tried after invalid_grant (wrong password), to avoid locking the account.
+        - name: Log in through the Keycloak login page
+          when:
+            - direct_tok.json.access_token is not defined
+            - direct_tok.json.error | default('') != 'invalid_grant'
+          block:
+            - name: Generate PKCE verifier and state
+              ansible.builtin.set_fact:
+                pkce_verifier: "{{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['ascii_letters', 'digits']) }}"
+                login_state: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+              no_log: true
+
+            - name: Open login page
+              ansible.builtin.uri:
+                url: "{{ oidc.json.authorization_endpoint }}?{{ auth_query | urlencode }}"
+                return_content: true
+                validate_certs: "{{ validate_certs }}"
+              register: login_page
+              failed_when: false
+              no_log: true
+              vars:
+                b64url: ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_
+                # base64url(sha256(verifier)): 256 bits + 2 padding bits = 43 characters
+                challenge: >-
+                  {%- set n = (pkce_verifier | hash('sha256') | int(base=16)) * 4 -%}
+                  {%- for i in range(42, -1, -1) -%}{{ b64url[(n // 64 ** i) % 64] }}{%- endfor -%}
+                auth_query:
+                  response_type: code
+                  client_id: "{{ user_client }}"
+                  redirect_uri: "{{ tpa_origin }}"
+                  scope: "{{ user_scope }}"
+                  state: "{{ login_state }}"
+                  code_challenge: "{{ challenge }}"
+                  code_challenge_method: S256
+
+            # The form is only accepted if it posts back to the same Keycloak realm.
+            - name: Submit login form
+              ansible.builtin.uri:
+                url: "{{ form_action }}"
+                method: POST
+                headers:
+                  Cookie: "{{ login_page.cookies_string | default('') }}"
+                body_format: form-urlencoded
+                body:
+                  username: "{{ rhtpa_user }}"
+                  password: "{{ rhtpa_user_password }}"
+                  credentialId: ""
+                follow_redirects: none
+                validate_certs: "{{ validate_certs }}"
+              register: login_result
+              failed_when: false
+              no_log: true
+              vars:
+                form_action: >-
+                  {{ login_page.content | default('', true)
+                     | regex_findall('<form[^>]*\saction="([^"]+)"')
+                     | map('replace', '&amp;', '&')
+                     | select('match', (user_issuer | regex_escape) ~ '/login-actions/')
+                     | first | default('') }}
+              when: form_action | length > 0
+
+            - name: Exchange login code for token
+              ansible.builtin.uri:
+                url: "{{ oidc.json.token_endpoint }}"
+                method: POST
+                body_format: form-urlencoded
+                body:
+                  grant_type: authorization_code
+                  client_id: "{{ user_client }}"
+                  redirect_uri: "{{ tpa_origin }}"
+                  code: "{{ login_code | urldecode }}"
+                  code_verifier: "{{ pkce_verifier }}"
+                return_content: true
+                validate_certs: "{{ validate_certs }}"
+              register: code_tok
+              failed_when: false
+              no_log: true
+              vars:
+                location: "{{ login_result.location | default('', true) }}"
+                login_code: "{{ location | regex_findall('[?&]code=([^&#]+)') | first | default('') }}"
+              when:
+                - login_code | length > 0
+                - ('state=' ~ login_state) in location
+
+        - name: Stop if the login was refused
+          ansible.builtin.fail:
+            msg: >-
+              RHTPA login failed for user {{ rhtpa_user }}: {{
+              direct_tok.json.error_description | default('invalid username or password')
+              if direct_tok.json.error | default('') == 'invalid_grant'
+              else 'Keycloak did not accept the login (wrong password, or the account needs an action such as a password change)' }}.
+          when: direct_tok.json.access_token is not defined and code_tok.json.access_token is not defined
+
+        - name: Keep user token
+          ansible.builtin.set_fact:
+            rhtpa_access_token: "{{ direct_tok.json.access_token | default(code_tok.json.access_token | default('')) }}"
+          no_log: true
+
+    - name: Look up client secret via Keycloak admin (only if not supplied)
+      when: not use_user_login | bool and rhtpa_client_secret | default('') | length == 0
+      no_log: "{{ hide_secrets }}"
+      block:
+        - name: Admin token (master realm)
+          ansible.builtin.uri:
+            url: "https://{{ keycloak_host }}/realms/master/protocol/openid-connect/token"
+            method: POST
+            body_format: form-urlencoded
+            body:
+              grant_type: password
+              client_id: admin-cli
+              username: "{{ keycloak_admin_user }}"
+              password: "{{ keycloak_admin_password }}"
+            validate_certs: "{{ validate_certs }}"
+          register: admin_tok
+
+        - name: Find client UUID
+          ansible.builtin.uri:
+            url: "https://{{ keycloak_host }}/admin/realms/{{ realm }}/clients?clientId={{ client_id }}"
+            headers: { Authorization: "Bearer {{ admin_tok.json.access_token }}" }
+            validate_certs: "{{ validate_certs }}"
+          register: client_lookup
+          failed_when: >-
+            client_lookup.status != 200 or client_lookup.json is not defined
+            or client_lookup.json is not sequence or client_lookup.json | length == 0
+
+        - name: Read client secret
+          ansible.builtin.uri:
+            url: "https://{{ keycloak_host }}/admin/realms/{{ realm }}/clients/{{ client_lookup.json[0].id }}/client-secret"
+            headers: { Authorization: "Bearer {{ admin_tok.json.access_token }}" }
+            validate_certs: "{{ validate_certs }}"
+          register: secret_lookup
+
+        - name: Store client secret
+          ansible.builtin.set_fact:
+            rhtpa_client_secret: "{{ secret_lookup.json.value }}"
+
+    - name: Get RHTPA bearer token (client_credentials)
+      ansible.builtin.uri:
+        url: "https://{{ keycloak_host }}/realms/{{ realm }}/protocol/openid-connect/token"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          grant_type: client_credentials
+          client_id: "{{ client_id }}"
+          client_secret: "{{ rhtpa_client_secret }}"
+        validate_certs: "{{ validate_certs }}"
+      register: rhtpa_tok
+      when: not use_user_login | bool
+      no_log: "{{ hide_secrets }}"
+
+    - name: Set auth header
+      ansible.builtin.set_fact:
+        rhtpa_headers:
+          Authorization: "Bearer {{ rhtpa_access_token if use_user_login | bool else rhtpa_tok.json.access_token }}"
+          Accept: application/json
+      no_log: "{{ hide_secrets | bool or use_user_login | bool }}"
+
+    # ---------- 2a. Time window: fetch only the matching CVEs ----------
+    # total=true makes TPA return the real count, so the number of further pages is known.
+    - name: Fetch the CVEs published in the time window
+      when: use_window | bool
+      vars:
+        iso: '%Y-%m-%dT%H:%M:%SZ'
+        window_q: >-
+          published>={{ iso | strftime(window_start | int, utc=true) }}&published<{{ iso | strftime(window_end | int, utc=true) }}
+        window_url: >-
+          https://{{ rhtpa_host }}/api/v3/vulnerability?q={{ window_q | urlencode
+          }}&sort=published:desc,id:desc&limit={{ page_size }}&total=true
+      block:
+        - name: Fetch first page of the time window
+          ansible.builtin.uri:
+            url: "{{ window_url }}&offset=0"
+            headers: "{{ rhtpa_headers }}"
+            validate_certs: "{{ validate_certs }}"
+          register: window_first
+          no_log: "{{ hide_secrets }}"
+
+        - name: Fetch remaining pages of the time window
+          ansible.builtin.uri:
+            url: "{{ window_url }}&offset={{ item }}"
+            headers: "{{ rhtpa_headers }}"
+            validate_certs: "{{ validate_certs }}"
+          loop: "{{ range(page_size | int, [window_first.json.total | default(0, true) | int, max_items | int] | min, page_size | int) | list }}"
+          register: window_rest
+          no_log: "{{ hide_secrets }}"
+
+        # A CVE imported while paging can shift the pages, hence the unique filter.
+        - name: Combine the pages of the time window
+          ansible.builtin.set_fact:
+            tpa_items: "{{ all_items }}"
+            tpa_list_meta:
+              status: 200
+              pages: "{{ 1 + window_rest.results | length }}"
+              complete: >-
+                {{ all_items | length >= window_first.json.total | int
+                   if window_first.json.total | default(none) is not none
+                   else all_items | length < page_size | int }}
+          vars:
+            all_items: >-
+              {{ (window_first.json['items']
+                  + (window_rest.results | map(attribute='json') | map(attribute='items') | flatten(levels=1)))
+                 | unique(attribute='identifier') }}
+
+    # ---------- 2b. No time window: fetch every page ----------
+    # RHTPA returns "total": null, so keep reading until a page is shorter than page_size.
+    - name: Fetch all vulnerabilities (all pages)
+      ansible.builtin.include_tasks: tasks/tpa_paged_get.yml
+      vars:
+        _pg_url: "https://{{ rhtpa_host }}/api/v3/vulnerability"
+        _pg_key: __vulnerabilities__
+        _pg_label: vulnerability list
+        pager_max_items: "{{ max_items }}"
+      when: not use_window | bool
+
+    - name: Combine all pages
+      ansible.builtin.set_fact:
+        tpa_items: "{{ tpa_paged['__vulnerabilities__'] }}"
+        tpa_list_meta: "{{ tpa_paged_meta['__vulnerabilities__'] }}"
+      when: not use_window | bool
+
+    - name: Fail if the vulnerability list could not be read
+      ansible.builtin.fail:
+        msg: "RHTPA vulnerability list returned HTTP {{ tpa_list_meta.status }}."
+      when: tpa_list_meta.status != 200
+
+    # ---------- 3. Sort ----------
+    # Keys are built as strings so they sort correctly:
+    #   id        -> zero-padded "YYYY" + "NNNNNNNNNNNN" (numeric order, not text order)
+    #   published -> ISO-8601 timestamp (text order = time order); missing dates sort last
+    # A time window is always listed by published date.
+    - name: Sort vulnerabilities newest first
+      ansible.builtin.set_fact:
+        tpa_sorted_raw: >-
+          {%- set out = [] -%}
+          {%- for i in tpa_items -%}
+            {%- set ident = (i.identifier | default('')) | string -%}
+            {%- set parts = ident.split('-') -%}
+            {%- set is_cve = parts | length == 3 and parts[0] | upper == 'CVE'
+                             and parts[1] is match('^[0-9]{4}$') and parts[2] is match('^[0-9]+$') -%}
+            {%- if is_cve or not cve_only | bool -%}
+              {%- if sort_by == 'published' or use_window | bool -%}
+                {%- set key = (i.published | default('', true)) | string -%}
+              {%- elif is_cve -%}
+                {%- set key = '%04d%012d' | format(parts[1] | int, parts[2] | int) -%}
+              {%- else -%}
+                {%- set key = '' -%}
+              {%- endif -%}
+              {%- set _ = out.append({'id': ident, 'title': i.title | default(''),
+                                      'published': i.published | default(''), '_key': key}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ out | sort(attribute='_key', reverse=true) | to_json }}
+
+    - name: Normalise sorted list
+      ansible.builtin.set_fact:
+        tpa_sorted: >-
+          {{ (tpa_sorted_raw | from_json if tpa_sorted_raw is string else tpa_sorted_raw)
+             | map('dict2items') | map('rejectattr', 'key', 'eq', '_key') | map('items2dict') | list }}
+
+    - name: Fail if TPA returned no CVEs
+      ansible.builtin.fail:
+        msg: >-
+          TPA returned {{ tpa_items | length }} vulnerabilities but none
+          {{ 'with a CVE identifier' if cve_only | bool else '' }}. Check the API response.
+      when:
+        - tpa_sorted | length == 0
+        - not use_window | bool        # an empty time window is a valid result
+
+    - name: Set latest CVE
+      ansible.builtin.set_fact:
+        tpa_latest_cve: "{{ tpa_sorted[0] | default({}) }}"
+        tpa_cve_list: "{{ tpa_sorted if use_window | bool else tpa_sorted[: top_n | int] }}"
+
+    # ---------- 4. Output ----------
+    - name: Show latest CVE
+      ansible.builtin.debug:
+        msg:
+          - "Latest CVE  : {{ tpa_latest_cve.id }}   (sorted by {{ 'CVE number' if sort_by == 'id' else 'published date' }})"
+          - "Title       : {{ tpa_latest_cve.title | default('n/a', true) }}"
+          - "Published   : {{ tpa_latest_cve.published | default('n/a', true) }}"
+          - "Read        : {{ tpa_items | length }} vulnerabilities from TPA in {{ tpa_list_meta.pages }} page(s) ({{ tpa_sorted | length }} {{ 'CVEs' if cve_only | bool else 'entries' }})"
+      when: not use_window | bool
+
+    - name: Show CVEs published in the time window
+      ansible.builtin.debug:
+        msg: "{{ lines }}"
+      vars:
+        # Published times are shown in cve_utc_offset; tpa_cve_list keeps TPA's own UTC values.
+        lines: >-
+          {%- set out = ['Published  : ' ~ window_text,
+                         'CVEs found : ' ~ (tpa_cve_list | length)] -%}
+          {%- for c in tpa_cve_list -%}
+            {%- set utc = ((c.published | string)[:19] | to_datetime('%Y-%m-%dT%H:%M:%S')
+                           - '1970-01-01 00:00:00' | to_datetime).total_seconds() | int -%}
+            {%- set _ = out.append(c.id ~ '  |  ' ~ ('%Y-%m-%d %H:%M' | strftime(utc + window_offset | int, utc=true))
+                                   ~ '  |  ' ~ (c.title | default('', true) | truncate(80))) -%}
+          {%- endfor -%}
+          {{ out }}
+      when: use_window | bool
+
+    - name: Show top {{ top_n }} CVEs
+      ansible.builtin.debug:
+        msg: >-
+          {{ tpa_cve_list | map(attribute='id')
+             | zip(tpa_cve_list | map(attribute='published', default='') | map('default', 'no date', true),
+                   tpa_cve_list | map(attribute='title', default='') | map('default', '', true) | map('truncate', 80))
+             | map('join', '  |  ') | list }}
+      when: not use_window | bool
+
+    - name: Warn if the safety cap stopped reading early
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: stopped after {{ tpa_items | length }} vulnerabilities (max_items={{ max_items }}) and TPA
+          had more. Raise max_items, or the latest CVE may be missed.
+      when: not tpa_list_meta.complete | bool
+
+    - name: Publish result to downstream workflow nodes
+      ansible.builtin.set_stats:
+        data: >-
+          {{ {'tpa_latest_cve': tpa_latest_cve, 'tpa_cve_list': tpa_cve_list}
+             | combine({'tpa_cve_count': tpa_cve_list | length, 'tpa_cve_window': window_text}
+                       if use_window | bool else {})
+             | combine({'cve_id': tpa_latest_cve.id} if publish_cve_id | bool and tpa_latest_cve else {}) }}
+
+    #- name: Post to Slack
+    #  ansible.builtin.include_tasks: tasks/slack_notify.yml
+    #  when: notify_slack | bool
+    #  vars:
+    #    slack_status: completed
+    #    slack_title: "Latest CVE in TPA: {{ tpa_latest_cve.id }}"
+    #    slack_text: "{{ tpa_latest_cve.title | default('', true) }}\nPublished: {{ tpa_latest_cve.published | default('n/a', true) }}\n\nCheck the AAP job output for details.\nLink: https://myaap-ansible-automation-platform.apps.hub.lab.com/execution/jobs/playbook/{{ awx_job_id | default('n/a') }}/output"
+    #    slack_new_thread: false
+    #    slack_broadcast: false
